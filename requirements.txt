@@ -1,0 +1,8 @@
+streamlit>=1.52
+numpy
+pandas
+plotly
+cclib
+periodictable
+rdkit
+openpyxl

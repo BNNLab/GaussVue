@@ -1,0 +1,138 @@
+"""Single-file Gaussian IRC visualisation, regardless of IRC direction."""
+import re
+import numpy as np
+import pandas as pd
+import plotly.graph_objects as go
+import streamlit as st
+from .gaussian_io import parse_log, xyz_frame
+from .viewer import viewer
+
+HARTREE_TO_KCAL = 627.509474
+NUM = r'[-+]?\d+(?:\.\d*)?(?:[EeDd][-+]?\d+)?'
+
+
+def parse_irc(raw):
+    text = raw.decode('utf-8', errors='replace')
+    if 'O   R   C   A' in text[:3000]:
+        raise ValueError('This is an ORCA output, not a Gaussian IRC output.')
+    if not re.search(r'\bIRC\b|reaction path|intrinsic reaction coordinate', text, re.I):
+        raise ValueError('This file does not appear to contain an IRC calculation.')
+    data = parse_log(raw)
+    numbers = np.asarray(getattr(data, 'atomnos', []), dtype=int)
+    coords = np.asarray(getattr(data, 'atomcoords', []), dtype=float)
+    if coords.ndim != 3 or not len(coords) or not len(numbers):
+        raise ValueError('No molecular geometries could be extracted from this output.')
+    # Gaussian reaction-path summary contains energy (Eh) and path coordinate.
+    # Extract only explicit summary rows, never arbitrary SCF iterations.
+    summaries = re.findall(
+        r'Summary of reaction path following(.*?)(?=Summary of reaction path following|Normal termination|Job cpu time|Leave Link|\Z)',
+        text, flags=re.I | re.S)
+    records = []
+    for block in summaries:
+        for line in block.splitlines():
+            m = re.fullmatch(r'\s*('+NUM+r')\s+('+NUM+r')\s*', line, re.I)
+            if m:
+                energy = float(m.group(1).replace('D','E'))
+                coordinate = float(m.group(2).replace('D','E'))
+                if -100000 < energy < 10000:
+                    records.append((coordinate, energy))
+    scf = np.asarray(getattr(data, "scfenergies", []), dtype=float)
+    return numbers, coords, records, scf
+
+
+def render(style, bg, spin):
+    st.subheader('Intrinsic reaction coordinate (IRC)')
+    st.caption('Upload one Gaussian IRC output (.log/.out): forward, reverse, or both directions. No direction selection is required.')
+    uploaded = st.file_uploader('Gaussian IRC output', type=['log','out'], key='irc_single_output')
+    if uploaded is None:
+        st.info('Choose a Gaussian IRC output file to visualise the saved reaction path.')
+        return
+    try:
+        numbers, coords, summary, scf = parse_irc(uploaded.getvalue())
+    except Exception as exc:
+        st.error(f'Could not read IRC output: {exc}')
+        return
+    n = len(coords)
+    identity = (uploaded.name, hash(uploaded.getvalue()))
+    if st.session_state.get('irc_single_identity') != identity:
+        st.session_state['irc_single_identity'] = identity
+        st.session_state['irc_single_step'] = 1
+        st.session_state['irc_single_last_clicked'] = None
+    if 'irc_single_pending' in st.session_state:
+        st.session_state['irc_single_step'] = st.session_state.pop('irc_single_pending')
+    st.metric('Saved geometries', n)
+    left, right = st.columns([3,2])
+    with right:
+        step = st.slider('Reaction-path geometry', 1, n, key='irc_single_step')
+        animate = st.toggle('Animate reaction path', value=False, disabled=n < 2, key='irc_single_animate')
+        matched = len(summary) == n
+        if matched:
+            x = np.array([p[0] for p in summary], float)
+            energy = np.array([p[1] for p in summary], float)
+            relative = (energy-energy.max()) * HARTREE_TO_KCAL
+            fig = go.Figure(go.Scatter(x=x, y=relative, mode='lines+markers',
+                marker=dict(size=8), customdata=np.arange(1,n+1), name='IRC'))
+            fig.update_layout(height=340, xaxis_title='Reaction coordinate (Gaussian units)',
+                yaxis_title='Energy relative to maximum (kcal/mol)',
+                clickmode='event+select', margin=dict(l=20,r=20,t=20,b=20))
+            selection = st.plotly_chart(fig, key='irc_single_profile', on_select='rerun',
+                selection_mode='points', use_container_width=True)
+            if selection.selection.points:
+                clicked = int(selection.selection.points[-1]['customdata'])
+                if clicked != st.session_state['irc_single_last_clicked']:
+                    st.session_state['irc_single_last_clicked'] = clicked
+                    st.session_state['irc_single_pending'] = clicked
+                    st.rerun()
+            st.metric('Relative energy', f'{relative[step-1]:.2f} kcal/mol')
+            st.caption('Click a profile point to display its corresponding geometry.')
+        else:
+            # The IRC summary is often missing or its point count differs from
+            # cclib's saved geometry count. Still show the actual SCF history,
+            # as in the Visualisation tab, without implying a false mapping.
+            finite = np.isfinite(scf)
+            if finite.any():
+                energy_eh = scf / 27.211386245988
+                values = energy_eh[finite]
+                ymin, ymax = float(values.min()), float(values.max())
+                pad = max((ymax - ymin) * 0.05, 1e-6)
+                fig = go.Figure(go.Scatter(
+                    x=np.arange(1, len(energy_eh) + 1), y=energy_eh,
+                    mode='lines+markers', name='SCF energy',
+                    line=dict(color='#38bdf8', width=2), marker=dict(size=5)))
+                fig.update_layout(height=340, xaxis_title='SCF energy entry',
+                    yaxis_title='Electronic energy (Eh)', yaxis_range=[ymin-pad, ymax+pad],
+                    margin=dict(l=20,r=20,t=20,b=20), showlegend=False)
+                aligned = len(energy_eh) == n and bool(finite.all())
+                if aligned:
+                    fig.update_layout(clickmode='event+select')
+                    selection = st.plotly_chart(fig, key='irc_scf_history',
+                        on_select='rerun', selection_mode='points', use_container_width=True)
+                    if selection.selection.points:
+                        clicked = int(selection.selection.points[-1]['point_index']) + 1
+                        if clicked != st.session_state.get('irc_single_last_clicked'):
+                            st.session_state['irc_single_last_clicked'] = clicked
+                            st.session_state['irc_single_pending'] = clicked
+                            st.rerun()
+                    st.caption('SCF entries and saved geometries have equal counts. Click a point to select the corresponding geometry; verify the alignment for your Gaussian job.')
+                else:
+                    st.plotly_chart(fig, use_container_width=True)
+                    st.caption('SCF energy history is displayed, but SCF entries cannot be reliably matched to IRC geometries. Point-to-geometry selection is disabled.')
+            else:
+                st.warning('No IRC summary profile or SCF energy history could be extracted from this output.')
+        current = xyz_frame(numbers, coords[step-1], f'IRC step {step}')
+        st.download_button('Download selected XYZ', current, file_name=f'irc_{step}.xyz')
+        frames = [xyz_frame(numbers, c, f'IRC step {i+1}') for i,c in enumerate(coords)]
+        st.download_button('Download full XYZ trajectory', ''.join(frames), file_name='irc_trajectory.xyz')
+    with left:
+        if animate:
+            viewer(frames=frames, style=style, bg=bg, spin=spin, animate=True)
+        else:
+            viewer(xyz=current, style=style, bg=bg, spin=spin)
+    #with st.expander('Reaction-path data'):
+    #    table = pd.DataFrame({'Step':np.arange(1,n+1)})
+    #    if matched:
+    #        table['Reaction coordinate'] = x
+    #        table['Energy (Eh)'] = energy
+    #        table['Relative energy (kcal/mol)'] = relative
+    #    st.dataframe(table, hide_index=True, use_container_width=True)
+    st.caption('Geometry frames are shown in the order extracted from the file. For a both-direction job, review the trajectory around the transition state: Gaussian may print each branch separately.')
